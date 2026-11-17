@@ -263,6 +263,7 @@ module part
  integer, parameter :: ihall = 2 ! eta_hall
  integer, parameter :: iambi = 3 ! eta_ambi
  integer, parameter :: iion  = 4 ! ionisation fraction
+ integer, parameter :: itlastohm = 5 ! time of last implicit Ohmic update (not written to dumps)
  character(len=*), parameter :: eta_nimhd_label(4) = (/'eta_{OR}','eta_{HE}','eta_{AD}','ne/n    '/)
 !
 !-- Ray tracing : optical depth
@@ -415,10 +416,10 @@ module part
 !
 !--size of the buffer required for transferring particle
 !  information between MPI threads: an upper bound on the values packed by
-!  fill_sendbuf, i.e. 142 for all optional fields that do not depend on the
+!  fill_sendbuf, i.e. 143 for all optional fields that do not depend on the
 !  number of dust species, plus the dust arrays and the chemical abundances
 !
- integer, parameter :: ipartbufsize = 142 + 6*maxdustsmall + 2*maxdusttypes &
+ integer, parameter :: ipartbufsize = 143 + 6*maxdustsmall + 2*maxdusttypes &
                                     + max(nabundances,krome_nmols) &
                                     + 3 + n_nden_phantom & ! Bxyz, nden_nimhd
                                     + 6  ! Stamatellos cooling stores
@@ -529,7 +530,7 @@ subroutine allocate_part
  call allocate_array('dsdt_ptmass_sinksink', dsdt_ptmass_sinksink, 3, maxptmass)
  call allocate_array('poten', poten, maxgrav)
  call allocate_array('nden_nimhd', nden_nimhd, n_nden_phantom, maxmhdni)
- call allocate_array('eta_nimhd', eta_nimhd, 4, maxmhdni)
+ call allocate_array('eta_nimhd', eta_nimhd, 5, maxmhdni)
  call allocate_array('luminosity', luminosity, maxlum)
  call allocate_array('fxyzu', fxyzu, maxvxyzu, maxan)
  call allocate_array('fxyz_drag', fxyz_drag, 3, maxdustan)

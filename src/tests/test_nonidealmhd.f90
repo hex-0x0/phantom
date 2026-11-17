@@ -41,7 +41,7 @@ subroutine test_nonidealmhd(ntests,npass,string)
  use dim, only:mhd_nonideal
  integer,          intent(inout) :: ntests,npass
  character(len=*), intent(in)    :: string
- logical :: testdamp,testshock,testeta,testall
+ logical :: testdamp,testshock,testeta,testohm,testall
 
  ! skip if not compiled with non-ideal MHD
  if (.not.mhd_nonideal) then
@@ -53,6 +53,7 @@ subroutine test_nonidealmhd(ntests,npass,string)
  testdamp   = .false.
  testshock  = .false.
  testeta = .false.
+ testohm    = .false.
  testall    = .false.
  select case(trim(string))
  case('nimhddamp','wavedamp')
@@ -61,6 +62,8 @@ subroutine test_nonidealmhd(ntests,npass,string)
     testshock = .true.
  case('nimhdarrays','nimhdeta')
     testeta = .true.
+ case('nimhdohm','ohmdecay')
+    testohm = .true.
  case default
     testall = .true.
  end select
@@ -77,6 +80,10 @@ subroutine test_nonidealmhd(ntests,npass,string)
  ! Test that values of diffusion coefficients are as expected
  !
  if (testeta .or. testall) call test_etaval(ntests,npass)
+ !
+ ! Test decay of a field by implicit Ohmic resistivity
+ !
+ if (testohm .or. testall) call test_ohmdecay(ntests,npass)
  !
  if (id==master) write(*,"(/,a)") '<-- NON-IDEALMHD TEST COMPLETE'
 
@@ -638,5 +645,304 @@ subroutine test_etaval(ntests,npass)
  call update_test_scores(ntests,nerr,npass)
 
 end subroutine test_etaval
+
+!--------------------------------------------------------------------------
+!+
+!  Tests the decay of B_y = B0 sin(kx) by Ohmic resistivity integrated
+!  implicitly, with a timestep much longer than the explicit Ohmic
+!  timestep (e.g. Fig. A1 of Wurster, Bate & Price 2018). The exact
+!  solution is B_y = B0 sin(kx) exp(-k^2 eta t)
+!+
+!--------------------------------------------------------------------------
+subroutine test_ohmdecay(ntests,npass)
+ use dim, only:periodic
+ use io,  only:nprocs
+ integer, intent(inout) :: ntests,npass
+
+ if (.not.periodic) then
+    if (id==master) write(*,"(/,a)") '--> skipping implicit Ohmic resistivity tests (need -DPERIODIC)'
+    return
+ endif
+ if (nprocs > 1) then
+    if (id==master) write(*,"(/,a)") '--> skipping implicit Ohmic resistivity tests (not yet implemented with MPI)'
+    return
+ endif
+ call test_ohm_operator(ntests,npass)
+ call test_ohmdecay_theta(0.5,ntests,npass)
+ call test_ohmdecay_theta(1.0,ntests,npass)
+
+end subroutine test_ohmdecay
+
+!--------------------------------------------------------------------------
+!+
+!  the implicit operator should be the explicit one: the rate of change
+!  of B/rho from do_ohmic_implicit over a tiny step should equal dB/dt
+!  from derivs with the explicit Ohmic term, for a 3D field
+!+
+!--------------------------------------------------------------------------
+subroutine test_ohm_operator(ntests,npass)
+ use part,                 only:npart,xyzh,Bevol,dBevol,eta_nimhd
+ use deriv,                only:get_derivs_global
+ use nicil,                only:Cdt_diff,C_OR
+ use resistivity_implicit, only:implicit_ohm,do_ohmic_implicit
+ integer, intent(inout) :: ntests,npass
+ integer :: ierr,nerr(1)
+ real    :: B0,kx,dt0,errmax
+ real, allocatable :: dBexp(:,:),dBimp(:,:),dt_ohm(:),du_ohm(:)
+
+ if (id==master) write(*,"(/,a)") '--> testing implicit Ohmic operator against explicit (nimhdohm)'
+ call setup_ohm_box(3,B0,kx)
+ allocate(dBexp(3,npart),dBimp(3,npart),dt_ohm(npart),du_ohm(npart))
+
+ ! static gas, no artificial resistivity or cleaning: dB/dt is all Ohmic
+ implicit_ohm = .false.
+ call get_derivs_global()
+ dBexp = dBevol(1:3,1:npart)
+
+ dt0    = 1.e-6*Cdt_diff*minval(xyzh(4,1:npart))**2/C_OR
+ dt_ohm = dt0
+ call do_ohmic_implicit(npart,xyzh,Bevol,eta_nimhd,dt_ohm,dBimp,du_ohm,ierr)
+ dBimp  = dBimp/dt0
+ errmax = maxval(abs(dBimp - dBexp))/maxval(abs(dBexp))
+ if (id==master) write(*,"(a,es10.3)") '    max |dB/dt| explicit = ',maxval(abs(dBexp))
+
+ nerr = 0
+ call checkval(errmax,0.0,1.e-4,nerr(1),'implicit rate of change of B against explicit')
+ call update_test_scores(ntests,nerr,npass)
+
+end subroutine test_ohm_operator
+
+!--------------------------------------------------------------------------
+!+
+!  periodic box of static gas with constant Ohmic resistivity and a weak
+!  field, either B = B0 sin(kx x) yhat (ifield = 2), or a divergence-free
+!  field with all three components (ifield = 3)
+!+
+!--------------------------------------------------------------------------
+subroutine setup_ohm_box(ifield,B0,kx)
+ use physcon,  only:pi
+ use units,    only:set_units,utime,udist,umass,unit_Bfield
+ use boundary, only:set_boundary,xmin,xmax,ymin,ymax,zmin,zmax,dxbound,dybound,dzbound
+ use kernel,   only:hfact_default
+ use part,     only:init_part,npart,xyzh,vxyzu,Bxyz,npartoftype,massoftype,set_particle_type,&
+                    Bevol,igas,alphaind
+ use eos,      only:ieos,polyk,gamma
+ use options,  only:alphaB,alpha,alphamax
+ use unifdis,  only:set_unifdis
+ use dim,      only:periodic
+ use io,       only:iverbose
+ use nicil,    only:nicil_initialise,eta_constant,eta_const_type,icnst, &
+                    use_ohm,use_hall,use_ambi,C_OR
+ use mpidomain,only:i_belong
+ integer, intent(in)  :: ifield
+ real,    intent(out) :: B0,kx
+ integer :: i,nx,ierr
+ real    :: deltax,ky,kz,rhozero,totmass,xi,yi,zi
+
+ call init_part()
+ nx     = 32
+ deltax = 1./nx
+ call set_boundary(-0.5,0.5,-0.5*sqrt(3.)/2.,0.5*sqrt(3.)/2.,-0.5*sqrt(6.)/3.,0.5*sqrt(6.)/3.)
+ kx      = 2.*pi/dxbound
+ ky      = 2.*pi/dybound
+ kz      = 2.*pi/dzbound
+ rhozero = 1.
+ B0      = 1.e-2   ! magnetic pressure << gas pressure, so the gas stays still
+ totmass = rhozero*dxbound*dybound*dzbound
+ npart   = 0
+ call set_unifdis('closepacked',id,master,xmin,xmax,ymin,ymax,zmin,zmax,&
+                   deltax,hfact_default,npart,xyzh,periodic,verbose=.false.,mask=i_belong)
+ vxyzu = 0.
+ Bxyz  = 0.
+ Bevol = 0.
+ do i=1,npart
+    call set_particle_type(i,igas)
+    xi = xyzh(1,i) - xmin
+    yi = xyzh(2,i) - ymin
+    zi = xyzh(3,i) - zmin
+    if (ifield==3) then
+       Bxyz(1,i) = B0*sin(kz*zi)
+       Bxyz(2,i) = B0*sin(kx*xi)
+       Bxyz(3,i) = B0*cos(ky*yi)
+    else
+       Bxyz(2,i) = B0*sin(kx*xi)
+    endif
+ enddo
+ Bevol(1:3,:)      = Bxyz(1:3,:)/rhozero
+ npartoftype(igas) = npart
+ massoftype(igas)  = totmass/npart
+ !
+ ! constant Ohmic resistivity only, no artificial dissipation
+ !
+ ieos           = 1
+ polyk          = 1.
+ gamma          = 1.
+ alphaB         = 0.
+ alpha          = 0.
+ alphamax       = 0.
+ alphaind       = 0.
+ iverbose       = 0
+ eta_constant   = .true.
+ eta_const_type = icnst
+ use_ohm        = .true.
+ use_hall       = .false.
+ use_ambi       = .false.
+ C_OR           = 1.
+ call set_units(mass=1.d0,dist=1.d0)
+ call nicil_initialise(real(utime),real(udist),real(umass),real(unit_Bfield),ierr)
+
+end subroutine setup_ohm_box
+
+!--------------------------------------------------------------------------
+!+
+!  decay of a sine wave in B by implicit Ohmic resistivity, with time
+!  centring theta, at the decay rate lambda of the explicit operator for
+!  this mode: Crank-Nicolson (theta = 1/2) is compared with exp(-lambda t),
+!  backward Euler (theta = 1) with its amplification factor
+!  1/(1 + lambda dt) per step
+!+
+!--------------------------------------------------------------------------
+subroutine test_ohmdecay_theta(theta,ntests,npass)
+ use boundary,       only:xmin
+ use part,           only:npart,xyzh,vxyzu,massoftype,Bevol,dBevol,igas,eta_nimhd,itlastohm
+ use step_lf_global, only:step,init_step
+ use deriv,          only:get_derivs_global
+ use eos,            only:ipdv_heating,ishock_heating
+ use options,        only:alphau
+ use dim,            only:maxvxyzu
+ use timestep,       only:dtmax
+ use io,             only:iverbose
+ use nicil,          only:C_OR,Cdt_diff
+ use resistivity_implicit, only:implicit_ohm,theta_ohm
+ real,    intent(in)    :: theta
+ integer, intent(inout) :: ntests,npass
+ integer                :: i,nsteps,nerr(5),ipdv_heating_in,ishock_heating_in
+ real                   :: kx,B0,t,dt,dtext,dtnew,dtohm,lambda
+ real                   :: sumbs,sumss,amp_num,amp_ana,errmax,hmin,etot0,emag0,errE,alphau_in,theta_in
+ real, parameter        :: tol = 1.e-2
+ logical                :: valid_dt
+
+ if (id==master) write(*,"(/,a,f4.2,a)") '--> testing decay by implicit Ohmic resistivity, theta = ',theta,' (nimhdohm)'
+ call setup_ohm_box(2,B0,kx)
+ !
+ ! with u evolved, only the Ohmic heating should change u: pdV work from
+ ! the small motions is first order in the (large) gas pressure, so is
+ ! switched off, as is artificial conductivity
+ !
+ ipdv_heating_in   = ipdv_heating
+ ishock_heating_in = ishock_heating
+ alphau_in         = alphau
+ ipdv_heating      = 0
+ ishock_heating    = 0
+ alphau            = 0.
+ theta_in          = theta_ohm
+ theta_ohm         = theta
+ !
+ ! decay rate of the mode with the explicit operator, lambda = -B.dB/dt / B.B
+ !
+ implicit_ohm = .false.
+ call get_derivs_global()
+ lambda = -dot_product(Bevol(2,1:npart),dBevol(2,1:npart))/dot_product(Bevol(2,1:npart),Bevol(2,1:npart))
+ implicit_ohm = .true.
+ if (id==master) write(*,"(a,f8.5)") '    explicit decay rate/(k^2 eta) = ',lambda/(kx**2*C_OR)
+ !
+ ! timestep well above the explicit Ohmic limit, but below the Courant limit
+ !
+ hmin   = minval(xyzh(4,1:npart))
+ dtohm  = Cdt_diff*hmin**2/C_OR
+ dt     = 4.e-3
+ nsteps = 12
+ if (id==master) write(*,"(a,es10.3,a,f6.1)") '    dt = ',dt,' = dt_ohm times ',dt/dtohm
+
+ call get_derivs_global()
+ call init_step(npart,0.,dtmax)
+ eta_nimhd(itlastohm,1:npart) = 0.
+ call get_energy(npart,massoftype(igas),xyzh,vxyzu,Bevol,etot0,emag0)
+ t        = 0.
+ errmax   = 0.
+ valid_dt = .true.
+ do i=1,nsteps
+    dtext = dt
+    call step(npart,npart,t,dt,dtext,dtnew)
+    t     = t + dt
+    if (dtnew < dt) valid_dt = .false.
+    call get_amplitude(npart,xyzh,Bevol,kx,xmin,sumbs,sumss)
+    amp_num = sumbs/sumss
+    if (theta < 0.75) then
+       amp_ana = B0*exp(-lambda*t)
+    else
+       amp_ana = B0/(1. + lambda*dt)**i
+    endif
+    errmax  = max(errmax,abs(amp_num - amp_ana)/amp_ana)
+    if (id==master .and. iverbose > 0) print*,t,amp_num,amp_ana
+ enddo
+ if (id==master) write(*,"(a,es10.3,a,es10.3)") '    B/B0 at end = ',amp_num/B0,', expected = ',amp_ana/B0
+ implicit_ohm   = .false.
+ theta_ohm      = theta_in
+ ipdv_heating   = ipdv_heating_in
+ ishock_heating = ishock_heating_in
+ alphau         = alphau_in
+ !
+ ! magnetic energy lost should all be in the gas (only checked if u is evolved)
+ !
+ call get_energy(npart,massoftype(igas),xyzh,vxyzu,Bevol,errE,emag0)
+ errE = abs(errE - etot0)/emag0
+
+ nerr = 0
+ call checkval(errmax,0.0,tol,nerr(1),'relative error in amplitude')
+ call checkval(lambda/(kx**2*C_OR),1.0,3.e-2,nerr(5),'explicit decay rate against k^2 eta')
+ call checkval(valid_dt,.true.,nerr(2),'dt not limited by Ohmic timestep')
+ call checkval(maxval(abs(Bevol(1:3:2,1:npart))) < 1.e-6*B0,.true.,nerr(3),'Bx and Bz stay zero')
+ if (maxvxyzu >= 4) call checkval(errE,0.0,1.e-4,nerr(4),'energy conservation relative to final magnetic energy')
+ call update_test_scores(ntests,nerr,npass)
+
+end subroutine test_ohmdecay_theta
+
+!--------------------------------------------------------------------------
+!+
+!  projection of B_y onto sin(k(x-xmin)), for the amplitude of the mode
+!+
+!--------------------------------------------------------------------------
+subroutine get_amplitude(npart,xyzh,Bevol,kx,xmin,sumbs,sumss)
+ integer, intent(in)  :: npart
+ real,    intent(in)  :: xyzh(:,:),Bevol(:,:),kx,xmin
+ real,    intent(out) :: sumbs,sumss
+ integer :: i
+ real    :: si
+
+ sumbs = 0.
+ sumss = 0.
+ do i=1,npart
+    si    = sin(kx*(xyzh(1,i)-xmin))
+    sumbs = sumbs + Bevol(2,i)*si   ! rho = 1, so B = Bevol
+    sumss = sumss + si*si
+ enddo
+
+end subroutine get_amplitude
+
+!--------------------------------------------------------------------------
+!+
+!  total (kinetic + thermal + magnetic) and magnetic energy
+!+
+!--------------------------------------------------------------------------
+subroutine get_energy(npart,pmass,xyzh,vxyzu,Bevol,etot,emag)
+ use part, only:rhoh
+ integer, intent(in)  :: npart
+ real,    intent(in)  :: pmass,xyzh(:,:),vxyzu(:,:),Bevol(:,:)
+ real,    intent(out) :: etot,emag
+ integer :: i
+ real    :: rhoi
+
+ etot = 0.
+ emag = 0.
+ do i=1,npart
+    rhoi = rhoh(xyzh(4,i),pmass)
+    emag = emag + 0.5*pmass*rhoi*dot_product(Bevol(1:3,i),Bevol(1:3,i))
+    etot = etot + 0.5*pmass*dot_product(vxyzu(1:3,i),vxyzu(1:3,i))
+    if (size(vxyzu,1) >= 4) etot = etot + pmass*vxyzu(4,i)
+ enddo
+ etot = etot + emag
+
+end subroutine get_energy
 
 end module testnimhd

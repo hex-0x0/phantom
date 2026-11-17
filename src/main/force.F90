@@ -957,6 +957,7 @@ subroutine compute_forces(i,iamgasi,iamdusti,xpartveci,hi,hi1,hi21,hi41,gradhi,g
                       use_sinktree,disc_viscosity,track_lum,igradomega,igradsoft,igradzeta
  use part,        only:rho,dvdx,aprmassoftype,shortsinktree
  use nicil,       only:nimhd_get_jcbcb,nimhd_get_dBdt
+ use resistivity_implicit, only:implicit_ohm
  use eos,         only:ieos,eos_is_non_ideal,use_var_comp,icooling
  use eos_stamatellos, only:getopac_opdep
  use HIIRegion,   only:iH2R,is_ionised
@@ -1064,7 +1065,7 @@ subroutine compute_forces(i,iamgasi,iamdusti,xpartveci,hi,hi1,hi21,hi41,gradhi,g
  real    :: sxxi,sxyi,sxzi,syyi,syzi,szzi
  real    :: visctermiso,visctermaniso
  real    :: pri,pro2i
- real    :: etaohmi,etahalli,etaambii
+ real    :: etaohmi,etahalli,etaambii,etaohmj
  real    :: jcbcbi(3),jcbi(3)
  real    :: alphai,grainmassi,graindensi,filfaci
  logical :: usej
@@ -1729,7 +1730,9 @@ subroutine compute_forces(i,iamgasi,iamdusti,xpartveci,hi,hi1,hi21,hi41,gradhi,g
                 dBnonideal = dBnonideal*pmjrho21grkerni
                 curlBj = divcurlB(2:4,j)
                 call nimhd_get_jcbcb(jcbcbj,jcbj,curlBj,Bxj,Byj,Bzj,Bj1)
-                call nimhd_get_dBdt(dBnonidealj,eta_nimhd(iohm,j),eta_nimhd(ihall,j),eta_nimhd(iambi,j) &
+                etaohmj = eta_nimhd(iohm,j)
+                if (implicit_ohm) etaohmj = 0.  ! done in resistivity_implicit
+                call nimhd_get_dBdt(dBnonidealj,etaohmj,eta_nimhd(ihall,j),eta_nimhd(iambi,j) &
                                    ,curlBj,jcbj,jcbcbj,runix,runiy,runiz)
                 dBnonideal = dBnonideal + dBnonidealj*pmjrho21grkernj
              endif
@@ -2255,6 +2258,7 @@ subroutine start_cell(cell,iphase,xyzh,vxyzu,gradh,divcurlv,divcurlB,dvdx,Bevol,
  use viscosity, only:irealvisc,bulkvisc
  use dust,      only:get_ts,idrag
  use options,   only:use_porosity,implicit_radiation
+ use resistivity_implicit, only:implicit_ohm
  use part,      only:grainsize,graindens,filfac
  use growth,    only:get_size
  use part,        only:ibin_old
@@ -2544,7 +2548,9 @@ subroutine start_cell(cell,iphase,xyzh,vxyzu,gradh,divcurlv,divcurlB,dvdx,Bevol,
           cell%xpartvec(idti,cell%npcell) = dti
        endif
        if (mhd_nonideal) then
+          ! Ohmic term, its heating and timestep are done in resistivity_implicit if implicit_ohm
           cell%xpartvec(ietaohmi,cell%npcell)        = eta_nimhd(iohm,i)
+          if (implicit_ohm) cell%xpartvec(ietaohmi,cell%npcell) = 0.
           cell%xpartvec(ietahalli,cell%npcell)       = eta_nimhd(ihall,i)
           cell%xpartvec(ietaambii,cell%npcell)       = eta_nimhd(iambi,i)
           cell%xpartvec(ijcbcbxi,cell%npcell)        = jcbcbi(1)

@@ -25,8 +25,8 @@ module step_lf_global
 ! :Dependencies: HIIRegion, boundary_dyn, cons2prim, cons2primsolver,
 !   cooling, cooling_radapprox, damping, deriv, dim, dynamic_dtmax, eos,
 !   extern_gr, growth, io, io_summary, metric_tools, mpiutils, options,
-!   part, porosity, ptmass, shock_capturing, substepping, timestep,
-!   timestep_ind, timing, utils_gr
+!   part, porosity, ptmass, resistivity_implicit, shock_capturing,
+!   substepping, timestep, timestep_ind, timing, utils_gr
 !
  use dim,  only:maxp,maxvxyzu,do_radiation,ind_timesteps
  use part, only:vpred,Bpred,dustpred,ppred
@@ -135,6 +135,8 @@ subroutine step(npart,nactive,t,dtsph,dtextforce,dtnew)
  use eos,             only:equationofstate
  use substepping,     only:substep,substep_gr,substep_sph_gr,substep_sph
  use ptmass,         only:ptmass_kick
+ use dim,            only:mhd_nonideal
+ use resistivity_implicit, only:implicit_ohm
  integer, intent(inout) :: npart
  integer, intent(in)    :: nactive
  real,    intent(in)    :: t,dtsph
@@ -442,6 +444,7 @@ subroutine step(npart,nactive,t,dtsph,dtextforce,dtnew)
        rad = radpred
        vxyzu(4,1:npart) = vpred(4,1:npart)
     endif
+    if (mhd_nonideal .and. implicit_ohm) call step_ohmic_implicit(npart,dtsph,timei)
 
     if (gr) vxyzu = vpred ! May need primitive variables elsewhere?
     if (dt_too_small) then
@@ -793,6 +796,82 @@ subroutine step(npart,nactive,t,dtsph,dtextforce,dtnew)
  if (gr) call cons2primall(npart,xyzh,metrics,pxyzu,vxyzu,dens,eos_vars)
 
 end subroutine step
+
+!----------------------------------------------------------------
+!+
+!  integrate Ohmic resistivity implicitly over the time since the
+!  last update of each active gas particle (eta_nimhd(itlastohm,:),
+!  which moves with the particles), starting from the predicted
+!  field, and add the change in B/rho and u to both the predicted
+!  and the evolved variables. Called once per step, after the
+!  predictor call to derivs; the explicit Ohmic terms are switched
+!  off in force.
+!+
+!----------------------------------------------------------------
+subroutine step_ohmic_implicit(npart,dtsph,timei)
+ use io,           only:fatal,warning
+ use part,         only:xyzh,vxyzu,Bevol,eta_nimhd,iphase,iactive,iamtype,igas,&
+                        maxphase,ibin_old,isdead_or_accreted,itlastohm
+ use resistivity_implicit, only:do_ohmic_implicit,ierr_neighbourlist_empty
+ integer, intent(in) :: npart
+ real,    intent(in) :: dtsph,timei
+ real, allocatable :: dt_ohm(:),dBevol_ohm(:,:),du_ohm(:)
+ integer :: i,ierr,nreset
+ real    :: dtmaxi,dtbin
+ logical :: isgas
+
+ ! longest step a particle can have taken since its last update
+ if (ind_timesteps) then
+    dtmaxi = ibin_dts(itdt,0)
+ else
+    dtmaxi = dtsph
+ endif
+ allocate(dt_ohm(npart),dBevol_ohm(3,npart),du_ohm(npart))
+ nreset = 0
+ !$omp parallel do schedule(static) default(none) &
+ !$omp shared(npart,xyzh,iphase,ibin_old,ibin_dts,dtsph,dt_ohm,maxphase,maxp,eta_nimhd,timei,dtmaxi) &
+ !$omp private(i,isgas,dtbin) reduction(+:nreset)
+ do i=1,npart
+    dt_ohm(i) = 0.
+    if (isdead_or_accreted(xyzh(4,i))) cycle
+    isgas = .true.
+    if (maxphase==maxp) isgas = (iamtype(iphase(i))==igas .and. iactive(iphase(i)))
+    if (.not.isgas) cycle
+    dt_ohm(i) = timei - eta_nimhd(itlastohm,i)
+    ! timei - tlast has a round-off error of order spacing(timei), which can exceed 1e-12 dtmax
+    if (dt_ohm(i) < 0. .or. dt_ohm(i) > dtmaxi*(1. + 1.e-12) + 4.*spacing(timei)) then
+       ! time of last update not set (e.g. particle added during the run): use this step
+       if (ind_timesteps) then
+          dtbin = ibin_dts(itdt,ibin_old(i))
+       else
+          dtbin = dtsph
+       endif
+       dt_ohm(i) = dtbin
+       nreset = nreset + 1
+    endif
+ enddo
+ !$omp end parallel do
+ if (nreset > 0) call warning('step','time of last implicit Ohmic update not set; used particle timestep',ival=nreset)
+
+ call do_ohmic_implicit(npart,xyzh,Bpred,eta_nimhd,dt_ohm,dBevol_ohm,du_ohm,ierr)
+ if (ierr==ierr_neighbourlist_empty) call fatal('step','implicit Ohmic solve: empty neighbour list')
+
+ !$omp parallel do schedule(static) default(none) &
+ !$omp shared(npart,Bpred,Bevol,vpred,vxyzu,dBevol_ohm,du_ohm,dt_ohm,eta_nimhd,timei) private(i)
+ do i=1,npart
+    if (dt_ohm(i) <= 0.) cycle
+    Bpred(1:3,i) = Bpred(1:3,i) + dBevol_ohm(:,i)
+    Bevol(1:3,i) = Bevol(1:3,i) + dBevol_ohm(:,i)
+    if (maxvxyzu >= 4) then
+       vpred(4,i) = vpred(4,i) + du_ohm(i)
+       vxyzu(4,i) = vxyzu(4,i) + du_ohm(i)
+    endif
+    eta_nimhd(itlastohm,i) = timei
+ enddo
+ !$omp end parallel do
+ deallocate(dt_ohm,dBevol_ohm,du_ohm)
+
+end subroutine step_ohmic_implicit
 
 !----------------------------------------------------------------
 !+

@@ -261,9 +261,9 @@ subroutine read_infile_and_initial_conditions(infile,logfile,evfile,dumpfile,tim
  use writeheader,      only:write_codeinfo,write_header
  use cpuinfo,          only:print_cpuinfo
  use io,               only:fatal,warning
- use dim,              only:idumpfile,gr,do_radiation
+ use dim,              only:idumpfile,gr,do_radiation,mhd_nonideal
  use metric,           only:update_metric
- use part,             only:npart,radprop,itlastrad
+ use part,             only:npart,radprop,itlastrad,eta_nimhd,itlastohm
  character(len=*), intent(inout) :: infile,logfile,evfile,dumpfile
  real,             intent(out)   :: time
  integer,          intent(out)   :: ierr
@@ -292,8 +292,9 @@ subroutine read_infile_and_initial_conditions(infile,logfile,evfile,dumpfile,tim
  call read_dump(trim(dumpfile),time,hfactfile,idisk1,iprint,id,nprocs,ierr)
  if (ierr /= 0) call fatal('initial','error reading dumpfile')
 
- ! implicit radiation integrates each particle from the time of its last update
+ ! implicit radiation and Ohmic resistivity integrate each particle from the time of its last update
  if (do_radiation) radprop(itlastrad,1:npart) = time
+ if (mhd_nonideal) eta_nimhd(itlastohm,1:npart) = time
 
  if (gr) call update_metric(time)
 
