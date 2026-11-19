@@ -20,7 +20,8 @@ module evolve
 !   checkconserved, dim, divb_projection, dynamic_dtmax, easter_egg,
 !   energies, evolve_utils, forcing, growth_coala, inject, io, io_control,
 !   io_summary, mpiutils, part, partinject, ptmass, radiation_utils,
-!   step_lf_global, timestep, timestep_ind, timing
+!   step_lf_global, supertimestep, timestep, timestep_ind, timestep_sts,
+!   timing
 !
  use dim, only:ind_timesteps
  implicit none
@@ -55,11 +56,13 @@ subroutine evol_init(time,dtmax,rhomaxnow,dt)
  use part,           only:npart
  use ptmass,         only:set_integration_precision
  use step_lf_global, only:init_step
- use timestep,       only:dtinject,dtrad
+ use timestep,       only:dtinject,dtrad,dtdiff
  use timestep_ind,   only:reset_time_per_bin,nbinmax
+ use timestep_sts,   only:sts_get_dtau_next,sts_init_bins,sts_init_step,use_sts
  use timing,         only:get_timings,setup_timers
  real, intent(in)    :: time,dtmax,rhomaxnow
  real, intent(inout) :: dt
+ real :: dtau
 
  dtlast    = 0.
  dtinject  = huge(dtinject)
@@ -78,7 +81,13 @@ subroutine evol_init(time,dtmax,rhomaxnow,dt)
     use_global_dt = .false.
     dt = dtmax/2.**nbinmax  ! use 2.0 here to allow for step too small
     call reset_time_per_bin() ! initialise bin timers
+    if (use_sts) call sts_init_bins(npart,nbinmax)
     call init_step(npart,time,dtmax)
+    if (use_sts) then
+       ! overwrite twas for the particles that take supersteps
+       call sts_get_dtau_next(dtau,dt,dtmax,dtdiff,nbinmax)
+       call sts_init_step(npart,time,dtau)
+    endif
  else
     use_global_dt = .true.
     nbinmax   = 0 ! dummy value
@@ -110,6 +119,9 @@ subroutine evol(infile,logfile,evfile,dumpfile,flag)
  use part,             only:grainsize,dustevol,deltav,eos_vars,fext,dustfrac
  use radiation_utils,  only:update_radenergy,exchange_radiation_energy,implicit_radiation
  use step_lf_global,   only:step
+ use supertimestep,    only:step_sts
+ use timestep_sts,     only:use_sts
+ use io,               only:iprint
  use timestep,         only:time,dt,dtmax,nsteps,dtextforce,rhomaxnow
  use timestep_ind,     only:nactive
  use growth_coala,     only:get_growth_rate_coala
@@ -140,7 +152,11 @@ subroutine evol(infile,logfile,evfile,dumpfile,flag)
     !--evolve data for one timestep
     !  for individual timesteps this is the shortest timestep
     !
-    call step(npart,nactive,time,dt,dtextforce,dtnew)
+    if (use_sts) then
+       call step_sts(npart,nactive,time,dt,dtextforce,dtnew,iprint)
+    else
+       call step(npart,nactive,time,dt,dtextforce,dtnew)
+    endif
     !
     ! Strang splitting: implicit update for another half step
     !

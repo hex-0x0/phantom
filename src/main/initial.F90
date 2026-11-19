@@ -23,7 +23,7 @@ module initial
 !   mpibalance, mpidomain, mpimemory, mpiutils, nicil, nicil_sup, omputils,
 !   options, part, partinject, porosity, ptmass, radiation_utils,
 !   readwrite_dumps, readwrite_infile, subgroup, timestep, timestep_ind,
-!   timing, units, utils_subgroup, writeheader
+!   timestep_sts, timing, units, utils_subgroup, writeheader
 !
 
  implicit none
@@ -334,6 +334,8 @@ subroutine initialise_physics_modules(dumpfile,infile,time,ierr)
  use part,           only:apr_level,xyzh,vxyzu,npart,nden_nimhd,&
                           eos_vars,tau,tau_lucy,imu,igamma,rho
  use units,        only:utime,udist,umass,unit_Bfield
+ use timestep,     only:dtdiff
+ use timestep_sts, only:use_sts,sts_initialise
  character(len=*), intent(in)  :: dumpfile,infile
  real,             intent(in)  :: time
  integer,          intent(out) :: ierr
@@ -353,6 +355,12 @@ subroutine initialise_physics_modules(dumpfile,infile,time,ierr)
        ' initial: Modifying mean molecular weight from ',gmw,' to ',gmw_nicil
  endif
  nden_nimhd = 0.0
+
+ ! initialise and verify parameters for super-timestepping
+ if (use_sts) then
+    call sts_initialise(ierr,dtdiff)
+    if (ierr > 0) call fatal('initial','super-timestepping: nu > 1 or < 0 or NaN')
+ endif
 
  !
  ! initialise the equation of state

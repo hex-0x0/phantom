@@ -26,7 +26,7 @@ module step_lf_global
 !   cooling, cooling_radapprox, damping, deriv, dim, dynamic_dtmax, eos,
 !   extern_gr, growth, io, io_summary, metric_tools, mpiutils, options,
 !   part, porosity, ptmass, shock_capturing, substepping, timestep,
-!   timestep_ind, timing, utils_gr
+!   timestep_ind, timestep_sts, timing, utils_gr
 !
  use dim,  only:maxp,maxvxyzu,do_radiation,ind_timesteps
  use part, only:vpred,Bpred,dustpred,ppred
@@ -109,7 +109,7 @@ subroutine step(npart,nactive,t,dtsph,dtextforce,dtnew)
                           dsdt_ptmass,fsink_old,ibin_wake,dptmass, &
                           pxyzu_ptmass,metrics_ptmass
  use part,           only:n_group,n_ingroup,n_sing,gtgrad,group_info,bin_info,nmatrix
- use part,           only:ibin,ibin_old,twas,iactive,ibin_wake
+ use part,           only:ibin,ibin_old,twas,iactive,ibin_wake,ibin_sts
  use part,           only:metricderivs,metricderivs_ptmass
  use deriv,          only:derivs
  use timestep,       only:dterr,bignumber,tolv
@@ -117,7 +117,8 @@ subroutine step(npart,nactive,t,dtsph,dtextforce,dtnew)
  use io_summary,     only:summary_printout,summary_variable,iosumtvi,iowake, &
                           iosumflrp,iosumflrps,iosumflrc
  use boundary_dyn,   only:dynamic_bdy,update_xyzminmax
- use timestep,       only:dtmax
+ use timestep,       only:dtmax,dtdiff
+ use timestep_sts,   only:sts_get_dtau_next,use_sts,sts_it_n
  use dynamic_dtmax,  only:dtmax_ifactor
  use timestep_ind,   only:get_dt,nbinmax,decrease_dtmax,dt_too_small
  use metric_tools,   only:imet_minkowski,imetric
@@ -148,7 +149,7 @@ subroutine step(npart,nactive,t,dtsph,dtextforce,dtnew)
  real               :: v2mean,hdti
  real(kind=4)       :: t1,t2,tcpu1,tcpu2
  real               :: pxi,pyi,pzi,p2i,p2mean
- real               :: dti,time_now
+ real               :: dti,time_now,dtsph_next
  logical, parameter :: allow_waking = .true.
  integer, parameter :: maxits = 30
  real,    parameter :: omegamin = 0.1  ! minimum damping factor in the velocity iterations
@@ -160,8 +161,8 @@ subroutine step(npart,nactive,t,dtsph,dtextforce,dtnew)
  timei  = t
  hdtsph = 0.5*dtsph
  dterr  = bignumber
-! determine twas for each ibin
- if (ind_timesteps) then
+! determine twas for each ibin (once per set of supersteps)
+ if (ind_timesteps .and. sts_it_n) then
     time_now = timei + dtsph
     do i=0,maxbins
        ibin_dts(ittwas,i) = (int(time_now*ibin_dts(itdt1,i),kind=8) + 0.5)*ibin_dts(itdt,i)
@@ -454,10 +455,20 @@ subroutine step(npart,nactive,t,dtsph,dtextforce,dtnew)
  endif
 
 !
-! determine what dt will be used on the next loop
+! determine what dt will be used on the next loop: with super-timestepping,
+! the next superstep; dtmax can only change after the last superstep
 !
- if (ind_timesteps .and. dtmax_ifactor /= 0) call decrease_dtmax(npart,maxbins,timei-dtsph,&
-                                                  dtmax_ifactor,dtmax,ibin,ibin_wake,ibin_dts)
+ dtsph_next = dtsph
+ if (ind_timesteps) then
+    if (use_sts) call sts_get_dtau_next(dtsph_next,dtsph,dtmax,dtdiff,nbinmax)
+    if (dtmax_ifactor /= 0 .and. sts_it_n) then
+       if (use_sts) then
+          call decrease_dtmax(npart,maxbins,timei-dtsph,dtmax_ifactor,dtmax,ibin,ibin_wake,ibin_dts,ibin_sts)
+       else
+          call decrease_dtmax(npart,maxbins,timei-dtsph,dtmax_ifactor,dtmax,ibin,ibin_wake,ibin_dts)
+       endif
+    endif
+ endif
 
 !-------------------------------------------------------------------------
 !  leapfrog corrector step: most of the time we should not need to take
@@ -491,7 +502,7 @@ subroutine step(npart,nactive,t,dtsph,dtextforce,dtnew)
 !$omp shared(xyzmh_ptmass,vxyz_ptmass,fxyz_ptmass,nptmass) &
 !$omp shared(dtsph,ufloor,icooling,Tfloor,rho) &
 !$omp shared(ibin,ibin_old,twas,timei,ibin_wake) &
-!$omp shared(ibin_dts,nbinmax) &
+!$omp shared(ibin_dts,nbinmax,ibin_sts,use_sts,sts_it_n,dtsph_next) &
 !$omp private(dti,hdti) &
 !$omp shared(rad,radpred,drad)&
 !$omp private(i,vxi,vyi,vzi) &
@@ -511,8 +522,18 @@ subroutine step(npart,nactive,t,dtsph,dtextforce,dtnew)
              !
              if (iactive(iphase(i))) then
                 ibin_wake(i) = 0       ! cannot wake active particles
-                hdti = timei - twas(i) ! = 0.5*get_dt(dtmax,ibin_old(i)) if dtmax has not changed & particle was not just woken up
-                dti = hdti + ibin_dts(ithdt,ibin(i))
+                hdti = timei - twas(i) ! = 0.5*get_dt(dtmax,ibin_old(i)) if .not.use_sts & dtmax has not changed & particle was not just woken up
+                if (use_sts) then
+                   ! particles taking the supersteps move to the end of the next superstep
+                   if (ibin(i) < ibin_sts(i)) ibin(i) = min(ibin_sts(i),nbinmax)
+                   if (.not.sts_it_n .or. ibin_sts(i) > ibin(i)) then
+                      dti = hdti + 0.5*dtsph_next
+                   else
+                      dti = hdti + ibin_dts(ithdt,ibin(i))
+                   endif
+                else
+                   dti = hdti + ibin_dts(ithdt,ibin(i))
+                endif
 
                 if (gr) then
                    pxyzu(:,i) = pxyzu(:,i) + dti*fxyzu(:,i)
@@ -576,7 +597,7 @@ subroutine step(npart,nactive,t,dtsph,dtextforce,dtnew)
              !
              !--Wake inactive particles for next step, if required
              !
-             if (ibin_wake(i) > ibin(i) .and. allow_waking) then
+             if (sts_it_n .and. ibin_wake(i) > ibin(i) .and. allow_waking) then
                 ibin_wake(i) = min(int(nbinmax,kind=1),ibin_wake(i))
                 nwake        = nwake + 1
                 twas(i)      = ibin_dts(ittwas,ibin_wake(i))

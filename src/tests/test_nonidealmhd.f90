@@ -20,8 +20,8 @@ module testnimhd
 ! :Runtime parameters: None
 !
 ! :Dependencies: boundary, deriv, dim, eos, io, kernel, mpidomain,
-!   mpiutils, nicil, options, part, physcon, step_lf_global, testutils,
-!   timestep, unifdis, units
+!   mpiutils, nicil, options, part, physcon, step_lf_global, supertimestep,
+!   testutils, timestep, timestep_ind, timestep_sts, unifdis, units
 !
  use testutils, only:checkval,update_test_scores
  use io,        only:id,master
@@ -41,7 +41,7 @@ subroutine test_nonidealmhd(ntests,npass,string)
  use dim, only:mhd_nonideal
  integer,          intent(inout) :: ntests,npass
  character(len=*), intent(in)    :: string
- logical :: testdamp,testshock,testeta,testall
+ logical :: testdamp,testshock,testeta,teststs,testall
 
  ! skip if not compiled with non-ideal MHD
  if (.not.mhd_nonideal) then
@@ -53,6 +53,7 @@ subroutine test_nonidealmhd(ntests,npass,string)
  testdamp   = .false.
  testshock  = .false.
  testeta = .false.
+ teststs    = .false.
  testall    = .false.
  select case(trim(string))
  case('nimhddamp','wavedamp')
@@ -61,6 +62,8 @@ subroutine test_nonidealmhd(ntests,npass,string)
     testshock = .true.
  case('nimhdarrays','nimhdeta')
     testeta = .true.
+ case('nimhdsts','sts')
+    teststs = .true.
  case default
     testall = .true.
  end select
@@ -77,6 +80,10 @@ subroutine test_nonidealmhd(ntests,npass,string)
  ! Test that values of diffusion coefficients are as expected
  !
  if (testeta .or. testall) call test_etaval(ntests,npass)
+ !
+ ! Test decay by Ohmic resistivity with super-timestepping
+ !
+ if (teststs .or. testall) call test_ohmsts(ntests,npass)
  !
  if (id==master) write(*,"(/,a)") '<-- NON-IDEALMHD TEST COMPLETE'
 
@@ -638,5 +645,203 @@ subroutine test_etaval(ntests,npass)
  call update_test_scores(ntests,nerr,npass)
 
 end subroutine test_etaval
+
+!--------------------------------------------------------------------------
+!+
+!  Tests super-timestepping: decay of a sine wave in B by constant Ohmic
+!  resistivity. The same decay is run with explicit steps below the Ohmic
+!  timestep, and with steps of 15 times the Ohmic timestep taken as
+!  supersteps; the two should agree. With individual timesteps all the
+!  particles are in bin 0 and take the supersteps. The explicit decay is also compared with the exact one,
+!  B0 exp(-k^2 eta t), which it matches to the spatial resolution (~2.5%
+!  slower at this resolution)
+!+
+!--------------------------------------------------------------------------
+subroutine test_ohmsts(ntests,npass)
+ use dim, only:periodic,isothermal
+ integer, intent(inout) :: ntests,npass
+ integer                :: nerr(6),nsts_exp,nsts_sts
+ real                   :: amp_exp,amp_sts,amp_ana,dtohm,Bxz_exp,Bxz_sts
+ real, parameter        :: tend    = 0.048
+ real, parameter        :: tol_ana = 3.e-2   ! explicit compared with the exact solution
+ real, parameter        :: tol_sts = 1.e-2   ! super-timestepped compared with explicit
+ logical                :: valid_exp,valid_sts
+
+ if (.not.isothermal .or. .not.periodic) then
+    if (id==master) write(*,"(/,a)") '--> skipping super-timestepping test (need -DISOTHERMAL and -DPERIODIC)'
+    return
+ endif
+ if (id==master) write(*,"(/,a)") '--> testing decay by Ohmic resistivity with super-timestepping (nimhdsts)'
+ call run_ohmdecay(.false.,tend/240.,240,amp_exp,amp_ana,dtohm,nsts_exp,valid_exp,Bxz_exp)
+ call run_ohmdecay(.true., tend/12., 12, amp_sts,amp_ana,dtohm,nsts_sts,valid_sts,Bxz_sts)
+ if (id==master) then
+    write(*,"(a,f6.2,a,f6.2,a)") '    dt = ',tend/240./dtohm,' dt_ohm (explicit), ',&
+                                 tend/12./dtohm,' dt_ohm (super-timestepping)'
+    write(*,"(3(a,es10.3))") '    B/B0 at end: explicit ',amp_exp,', super-timestepping ',amp_sts,', exact ',amp_ana
+ endif
+
+ nerr = 0
+ call checkval(abs(amp_exp-amp_ana)/amp_ana,0.0,tol_ana,nerr(1),'explicit amplitude compared to exact')
+ call checkval(abs(amp_sts-amp_exp)/amp_exp,0.0,tol_sts,nerr(2),'super-timestepped amplitude compared to explicit')
+ call checkval(nsts_sts,12,0,nerr(3),'steps taken as supersteps')
+ call checkval(valid_exp .and. tend/240. < dtohm,.true.,nerr(4),'explicit dt below the Ohmic timestep')
+ call checkval(valid_sts,.true.,nerr(5),'super-timestepped dt not limited by Ohmic timestep')
+ call checkval(max(Bxz_exp,Bxz_sts) < 1.e-6,.true.,nerr(6),'Bx and Bz stay zero')
+ call update_test_scores(ntests,nerr,npass)
+
+end subroutine test_ohmsts
+
+!--------------------------------------------------------------------------
+!+
+!  decay of B_y = B0 sin(kx) by constant Ohmic resistivity in a static,
+!  uniform periodic box, over nsteps steps of dt, with or without
+!  super-timestepping; returns the amplitudes B/B0 at the end
+!+
+!--------------------------------------------------------------------------
+subroutine run_ohmdecay(sts,dt,nsteps,amp_num,amp_ana,dtohm,nsts,valid_dt,Bxzmax)
+ use physcon,        only:pi
+ use units,          only:set_units,utime,udist,umass,unit_Bfield
+ use boundary,       only:set_boundary,xmin,xmax,ymin,ymax,zmin,zmax,dxbound,dybound,dzbound
+ use kernel,         only:hfact_default
+ use part,           only:init_part,npart,xyzh,vxyzu,Bxyz,npartoftype,massoftype,set_particle_type,&
+                          Bevol,igas,alphaind
+ use step_lf_global, only:init_step,step
+ use supertimestep,  only:step_sts
+ use timestep_sts,   only:use_sts,sts_initialise,icase_sts,iNosts,sts_get_dtau_next,sts_init_step
+ use timestep_ind,   only:nbinmax
+ use deriv,          only:get_derivs_global
+ use eos,            only:ieos,polyk,gamma
+ use options,        only:alphaB,alpha,alphamax
+ use unifdis,        only:set_unifdis
+ use timestep,       only:dtmax,dtdiff
+ use io,             only:iverbose,iprint
+ use nicil,          only:nicil_initialise,eta_constant,eta_const_type,icnst, &
+                          use_ohm,use_hall,use_ambi,C_OR,Cdt_diff
+ use mpidomain,      only:i_belong
+ use dim,            only:periodic,ind_timesteps
+ logical, intent(in)  :: sts
+ real,    intent(in)  :: dt
+ integer, intent(in)  :: nsteps
+ real,    intent(out) :: amp_num,amp_ana,dtohm,Bxzmax
+ integer, intent(out) :: nsts
+ logical, intent(out) :: valid_dt
+ integer                :: i,nx,nactive,ierr,itmp
+ integer(kind=8)        :: nptot
+ real                   :: deltax,x_min,y_min,z_min,kx,rhozero,B0,totmass
+ real                   :: t,dtext,dtnew,hmin,sumbs,sumss,dtau,Cdt_diff_in
+ !
+ ! uniform density, static gas with a weak sinusoidal field in y
+ !
+ call init_part()
+ nx      = 32
+ deltax  = 1./nx
+ x_min   = -0.5
+ y_min   = x_min*sqrt(3.0)/2.0
+ z_min   = x_min*sqrt(6.0)/3.0
+ call set_boundary(x_min,-x_min,y_min,-y_min,z_min,-z_min)
+ kx      = 2.0*pi/(xmax-xmin)
+ rhozero = 1.0
+ B0      = 1.e-2   ! magnetic pressure << gas pressure, so the gas stays still
+ totmass = rhozero*dxbound*dybound*dzbound
+ npart   = 0
+ itmp    = 1
+ call set_unifdis('closepacked',id,master,xmin,xmax,ymin,ymax,zmin,zmax,&
+                   deltax,hfact_default,npart,xyzh,periodic,verbose=.false.,mask=i_belong)
+ vxyzu = 0.0
+ Bxyz  = 0.0
+ Bevol = 0.0
+ do i=1,npart
+    call set_particle_type(i,igas)
+    Bxyz(2,i) = B0*sin(kx*(xyzh(1,i)-xmin))
+ enddo
+ Bevol(1:3,:)      = Bxyz(1:3,:)/rhozero
+ npartoftype(igas) = npart
+ nptot             = reduceall_mpi('+',npart)
+ massoftype(igas)  = totmass/nptot
+ !
+ ! runtime parameters: constant Ohmic resistivity only, no artificial dissipation
+ !
+ ieos           = 1
+ polyk          = 1.0
+ gamma          = 1.0
+ alphaB         = 0.0
+ alpha          = 0.0
+ alphamax       = 0.0
+ alphaind       = real(alpha,kind=kind(alphaind(1,itmp)))
+ iverbose       = 0
+ eta_constant   = .true.
+ eta_const_type = icnst
+ use_ohm        = .true.
+ use_hall       = .false.
+ use_ambi       = .false.
+ C_OR           = 1.0
+ Cdt_diff_in    = Cdt_diff
+ Cdt_diff       = 0.12    ! the default (other tests change it)
+ call set_units(mass=1.d0,dist=1.d0)
+ call nicil_initialise(real(utime),real(udist),real(umass),real(unit_Bfield),ierr)
+ use_sts = sts
+ call sts_initialise(ierr,dtdiff)
+ hmin  = reduceall_mpi('min',minval(xyzh(4,1:npart)))
+ dtohm = Cdt_diff*hmin**2/C_OR
+
+ ! with individual timesteps, every particle is in bin 0 if dtmax is the step
+ ! (the Ohmic timestep is only a limit without super-timestepping, where
+ ! the step is below it)
+ dtmax = dt
+ call get_derivs_global()
+ call init_step(npart,0.,dtmax)
+ if (ind_timesteps .and. use_sts) then
+    ! as in evol_init: start the particles taking supersteps
+    call sts_get_dtau_next(dtau,dt,dtmax,dtdiff,nbinmax)
+    call sts_init_step(npart,0.,dtau)
+ endif
+ t        = 0.
+ nsts     = 0
+ nactive  = npart
+ valid_dt = .true.
+ do i=1,nsteps
+    dtext = dt
+    if (use_sts) then
+       call step_sts(npart,nactive,t,dt,dtext,dtnew,iprint)
+       if (icase_sts /= iNosts) nsts = nsts + 1
+    else
+       call step(npart,nactive,t,dt,dtext,dtnew)
+    endif
+    t = t + dt
+    if (dtnew < dt) valid_dt = .false.
+ enddo
+ call get_amplitude(npart,xyzh,Bevol,kx,xmin,sumbs,sumss)
+ amp_num = sumbs/sumss/B0
+ amp_ana = exp(-kx**2*C_OR*t)
+ Bxzmax  = reduceall_mpi('max',maxval(abs(Bevol(1:3:2,1:npart))))/B0
+ use_sts  = .false.
+ Cdt_diff = Cdt_diff_in
+
+end subroutine run_ohmdecay
+
+!--------------------------------------------------------------------------
+!+
+!  projection of B_y onto sin(k(x-xmin)), for the amplitude of the mode:
+!  amplitude = sumbs/sumss, summed over all MPI tasks
+!+
+!--------------------------------------------------------------------------
+subroutine get_amplitude(npart,xyzh,Bevol,kx,xmin,sumbs,sumss)
+ integer, intent(in)  :: npart
+ real,    intent(in)  :: xyzh(:,:),Bevol(:,:),kx,xmin
+ real,    intent(out) :: sumbs,sumss
+ integer :: i
+ real    :: si
+
+ sumbs = 0.
+ sumss = 0.
+ do i=1,npart
+    si    = sin(kx*(xyzh(1,i)-xmin))
+    sumbs = sumbs + Bevol(2,i)*si   ! B/rho = B, since rho = 1
+    sumss = sumss + si*si
+ enddo
+ sumbs = reduceall_mpi('+',sumbs)
+ sumss = reduceall_mpi('+',sumss)
+
+end subroutine get_amplitude
 
 end module testnimhd

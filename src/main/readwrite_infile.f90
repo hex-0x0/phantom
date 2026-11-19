@@ -24,7 +24,7 @@ module readwrite_infile
 !   growth, growth_coala, infile_utils, injection, io, io_control,
 !   mcfost_utils, metric, mpiutils, neighkdtree, nicil_sup, options, part,
 !   porosity, ptmass, ptmass_radiation, radiation_utils, shock_capturing,
-!   timestep, utils_apr, viscosity
+!   timestep, timestep_sts, utils_apr, viscosity
 !
  use options,   only:iexternalforce
  use part,      only:hfact,tolh
@@ -55,6 +55,7 @@ subroutine write_infile(infile,logfile,evfile,dumpfile,iwritein,iprint)
  use utils_apr,        only:write_options_apr
  use dust_formation,   only:write_options_dust_formation
  use nicil_sup,        only:write_options_nicil
+ use timestep_sts,     only:write_options_sts
  use metric,           only:write_options_metric
  use eos,              only:write_options_eos,ishock_heating
  use ptmass,           only:write_options_ptmass
@@ -138,7 +139,10 @@ subroutine write_infile(infile,logfile,evfile,dumpfile,iwritein,iprint)
  if (nucleation) call write_options_dust_formation(iwritein)
  if (sink_radiation) call write_options_ptmass_radiation(iwritein)
 
- if (mhd_nonideal) call write_options_nicil(iwritein)
+ if (mhd_nonideal) then
+    call write_options_nicil(iwritein)
+    call write_options_sts(iwritein)
+ endif
 
  if (do_radiation) call write_options_radiation(iwritein)
 
@@ -298,6 +302,7 @@ subroutine read_options_from_db(db,nerr,logfile,dumpfile,evfile)
  use utils_apr,        only:read_options_apr
  use dust_formation,   only:read_options_dust_formation
  use nicil_sup,        only:read_options_nicil
+ use timestep_sts,     only:read_options_sts
  use cooling,          only:read_options_cooling
  use ptmass,           only:read_options_ptmass
  use ptmass_radiation, only:read_options_ptmass_radiation
@@ -356,7 +361,10 @@ subroutine read_options_from_db(db,nerr,logfile,dumpfile,evfile)
  if (nucleation) call read_options_dust_formation(db,nerr)
  if (sink_radiation) call read_options_ptmass_radiation(db,nerr)
 
- if (mhd_nonideal) call read_options_nicil(db,nerr)
+ if (mhd_nonideal) then
+    call read_options_nicil(db,nerr)
+    call read_options_sts(db,nerr)
+ endif
  if (do_radiation) call read_options_radiation(db,nerr)
  if (gr) call read_options_metric(db,nerr)
  call read_options_boundary(db,nerr)

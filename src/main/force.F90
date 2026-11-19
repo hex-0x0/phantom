@@ -43,8 +43,8 @@ module forces
 !   eos_shen, eos_stamatellos, growth, io, io_summary, kdtree, kernel,
 !   metric_tools, mpiderivs, mpiforce, mpikdtree, mpimemory, mpiutils,
 !   neighkdtree, nicil, options, part, physcon, ptmass, ptmass_heating,
-!   radiation_utils, shock_capturing, timestep, timestep_ind, timing,
-!   units, utils_gr, viscosity
+!   radiation_utils, shock_capturing, timestep, timestep_ind, timestep_sts,
+!   timing, units, utils_gr, viscosity
 !
  use dim, only:maxfsum,maxxpartveciforce,maxp,ndivcurlB,&
                maxdusttypes,maxdustsmall,do_radiation,maxpsph
@@ -213,6 +213,7 @@ subroutine force(icall,npart,xyzh,vxyzu,fxyzu,divcurlv,divcurlB,Bevol,dBevol,&
                         dragreg,filfac,fxyz_dragold,nptmass,shortsinktree,&
                         fxyz_ptmass_tree,bin_info,ipertg
  use timestep,     only:dtcourant,dtforce,dtrad,bignumber,dtdiff
+ use timestep_sts, only:use_sts
  use io_summary,   only:summary_variable, &
                         iosumdtf,iosumdtd,iosumdtv,iosumdtc,iosumdto,iosumdth,iosumdta, &
                         iosumdgs,iosumdge,iosumdgr,iosumdtfng,iosumdtdd,iosumdte,iosumdtB,iosumdense
@@ -221,6 +222,7 @@ subroutine force(icall,npart,xyzh,vxyzu,fxyzu,divcurlv,divcurlB,Bevol,dBevol,&
 #ifdef IND_TIMESTEPS
  use timestep_ind, only:nbinmax,ibinnow,get_newbin
  use timestep,     only:nsteps,time
+ use timestep_sts, only:nbinmaxsts
 #else
  use timestep,     only:C_cour,C_force
 #endif
@@ -291,7 +293,7 @@ subroutine force(icall,npart,xyzh,vxyzu,fxyzu,divcurlv,divcurlB,Bevol,dBevol,&
 #ifndef IND_TIMESTEPS
  real    :: dtmaxi,minglobdt,dtred(9)
 #else
- integer :: nbinmaxnew,ncheckbin
+ integer :: nbinmaxnew,nbinmaxstsnew,ncheckbin
  integer(kind=8) :: ndtsum(8)
  integer :: ndtforce,ndtforceng,ndtcool,ndtdrag,ndtdragd
  integer :: ndtvisc,ndtohm,ndthall,ndtambi,ndtdust,ndtrad,ndtclean
@@ -314,6 +316,7 @@ subroutine force(icall,npart,xyzh,vxyzu,fxyzu,divcurlv,divcurlB,Bevol,dBevol,&
 
 #ifdef IND_TIMESTEPS
  nbinmaxnew      = 0
+ nbinmaxstsnew   = 0
  ndtforce        = 0
  ndtforceng      = 0
  ndtcool         = 0
@@ -497,7 +500,7 @@ subroutine force(icall,npart,xyzh,vxyzu,fxyzu,divcurlv,divcurlB,Bevol,dBevol,&
 !$omp reduction(+:dtradfacmean,dtcleanfacmean) &
 !$omp reduction(max:dtohmfacmax,dthallfacmax,dtambifacmax,dtdustfacmax,dtradfacmax,dtcleanfacmax) &
 !$omp reduction(max:dtfrcfacmax,dtfrcngfacmax,dtdragfacmax,dtdragdfacmax,dtcoolfacmax,dtviscfacmax) &
-!$omp reduction(max:nbinmaxnew) &
+!$omp reduction(max:nbinmaxnew,nbinmaxstsnew) &
 #endif
 !$omp reduction(+:ndustres,dustresfacmean,ndense) &
 !$omp reduction(min:dtrad) &
@@ -576,7 +579,7 @@ subroutine force(icall,npart,xyzh,vxyzu,fxyzu,divcurlv,divcurlB,Bevol,dBevol,&
                              divBsymm,divcurlB,divcurlv,dBevol,ddustevol,deltav,dustgasprop,Vrel_disp,fxyz_drag,fext,dragreg,&
                              filfac,dtcourant,dtforce,dtvisc,dtohm,dthall,dtambi,dtdiff,dtmini,dtmaxi, &
 #ifdef IND_TIMESTEPS
-                             nbinmaxnew,ncheckbin, &
+                             nbinmaxnew,nbinmaxstsnew,ncheckbin, &
                              ndtforce,ndtforceng,ndtcool,ndtdrag,ndtdragd, &
                              ndtvisc,ndtohm,ndthall,ndtambi,ndtdust,ndtrad,ndtclean, &
                              dtitmp,dtrat, &
@@ -668,7 +671,7 @@ subroutine force(icall,npart,xyzh,vxyzu,fxyzu,divcurlv,divcurlB,Bevol,dBevol,&
                                           fxyz_drag,fext,dragreg, &
                                           filfac,dtcourant,dtforce,dtvisc,dtohm,dthall,dtambi,dtdiff,dtmini,dtmaxi, &
 #ifdef IND_TIMESTEPS
-                                          nbinmaxnew,ncheckbin, &
+                                          nbinmaxnew,nbinmaxstsnew,ncheckbin, &
                                           ndtforce,ndtforceng,ndtcool,ndtdrag,ndtdragd, &
                                           ndtvisc,ndtohm,ndthall,ndtambi,ndtdust,ndtrad,ndtclean, &
                                           dtitmp,dtrat, &
@@ -802,6 +805,11 @@ subroutine force(icall,npart,xyzh,vxyzu,fxyzu,divcurlv,divcurlB,Bevol,dBevol,&
  if (ndustres > 0) call summary_variable('dust',iosumdgr,ndustres  ,dustresfacmean/real(ndustres), dustresfacmax )
 #endif
 
+!
+! the diffusive timestep for super-timestepping is the minimum over all tasks
+!
+ if (use_sts) dtdiff = reduceall_mpi('min',dtdiff)
+
 #ifdef IND_TIMESTEPS
  ! check for nbinmaxnew = 0, can happen if all particles
  ! are dead/inactive, e.g. after sink creation or if all
@@ -813,6 +821,12 @@ subroutine force(icall,npart,xyzh,vxyzu,fxyzu,divcurlv,divcurlB,Bevol,dBevol,&
  if (ncheckbin == 0) nbinmaxnew = -1
  nbinmaxnew = int(reduceall_mpi('max',nbinmaxnew))
  if (nbinmaxnew >= 0) nbinmax = int(nbinmaxnew,kind=1)
+ ! likewise for the largest bin set by the diffusive timestep alone
+ if (use_sts) then
+    if (ncheckbin == 0) nbinmaxstsnew = -1
+    nbinmaxstsnew = int(reduceall_mpi('max',nbinmaxstsnew))
+    if (nbinmaxstsnew >= 0) nbinmaxsts = nbinmaxstsnew
+ endif
  ! the particles each constraint set the timestep of, summed over tasks in one reduction
  ndtsum = reduce_mpi('+',[ndtforce,ndtforceng,ndtcool,ndtdrag,ndtdragd,ndtdust,ndtrad,ndtclean])
  ndtforce   = int(ndtsum(1))
@@ -2750,7 +2764,7 @@ subroutine finish_cell_and_store_results(icall,cell,fxyzu,xyzh,vxyzu,poten,dt,dv
                                          fxyz_drag,fext,dragreg, &
                                          filfac,dtcourant,dtforce,dtvisc,dtohm,dthall,dtambi,dtdiff,dtmini,dtmaxi, &
 #ifdef IND_TIMESTEPS
-                                         nbinmaxnew,ncheckbin, &
+                                         nbinmaxnew,nbinmaxstsnew,ncheckbin, &
                                          ndtforce,ndtforceng,ndtcool,ndtdrag,ndtdragd, &
                                          ndtvisc,ndtohm,ndthall,ndtambi,ndtdust,ndtrad,ndtclean, &
                                          dtitmp,dtrat, &
@@ -2779,14 +2793,16 @@ subroutine finish_cell_and_store_results(icall,cell,fxyzu,xyzh,vxyzu,poten,dt,dv
  use dust,           only:drag_implicit
  use part,           only:bin_info,ipertg,fxyz_ptmass_tree
 #ifdef IND_TIMESTEPS
- use part,           only:ibin
+ use part,           only:ibin,ibin_sts
  use timestep_ind,   only:get_newbin,check_dtmin
+ use timestep_sts,   only:sts_it_n
 #endif
  use viscosity,      only:bulkvisc,dt_viscosity,irealvisc,shearfunc
  use kernel,         only:kernel_softening
  use neighkdtree,    only:get_distance_from_centre_of_mass,expand_fgrav_in_taylor_series
  use nicil,          only:nicil_get_dudt_nimhd,nicil_get_dt_nimhd
  use timestep,       only:C_cour,C_force,C_rad,bignumber,dtmax,psidecayfac,overcleanfac
+ use timestep_sts,   only:use_sts
  use units,          only:get_c_code
  use eos_shen,       only:eos_shen_get_dTdu
  use metric_tools,   only:unpack_metric
@@ -2823,7 +2839,7 @@ subroutine finish_cell_and_store_results(icall,cell,fxyzu,xyzh,vxyzu,poten,dt,dv
  real,            intent(inout) :: dtcourant,dtforce,dtvisc
  real,            intent(inout) :: dtohm,dthall,dtambi,dtdiff,dtmini,dtmaxi
 #ifdef IND_TIMESTEPS
- integer, intent(inout) :: nbinmaxnew,ncheckbin
+ integer, intent(inout) :: nbinmaxnew,nbinmaxstsnew,ncheckbin
  integer, intent(inout) :: ndtforce,ndtforceng,ndtcool,ndtdrag,ndtdragd
  integer, intent(inout) :: ndtvisc,ndtohm,ndthall,ndtambi,ndtdust,ndtrad,ndtclean
  real,    intent(inout) :: dtitmp,dtrat
@@ -3273,6 +3289,11 @@ subroutine finish_cell_and_store_results(icall,cell,fxyzu,xyzh,vxyzu,poten,dt,dv
           call nicil_get_dt_nimhd(dtohmi,dthalli,dtambii,hi,etaohmi,etahalli,etaambii)
           dtdiffi = min(dtohmi,dtambii)
           dtdiff  = min(dtdiff,dtdiffi)
+          if (use_sts) then
+             ! super-timestepped instead of limiting dt
+             dtohmi  = bignumber
+             dtambii = bignumber
+          endif
        endif
 
        ! timestep from physical viscosity
@@ -3416,7 +3437,8 @@ subroutine finish_cell_and_store_results(icall,cell,fxyzu,xyzh,vxyzu,poten,dt,dv
        dtchar = 'dt_courant'
     endif
     !
-    allow_decrease = (icall < 2)
+    ! during a set of supersteps only the last may move particles to a longer timestep
+    allow_decrease = ((icall < 2) .and. sts_it_n)
     call get_newbin(dti,dtmax,ibin(i),allow_decrease,dtchar=dtchar) ! get new timestep bin based on dti
     !
     ! Saitoh-Makino limiter, do not allow timestep to be more than 1 bin away from neighbours
@@ -3426,6 +3448,14 @@ subroutine finish_cell_and_store_results(icall,cell,fxyzu,xyzh,vxyzu,poten,dt,dv
     ! find the new maximum value of ibin
     nbinmaxnew = max(nbinmaxnew,int(ibin(i)))
     ncheckbin  = ncheckbin + 1
+    !
+    ! bin based entirely upon the diffusive timestep, used to choose the
+    ! particles that take the supersteps
+    if (use_sts) then
+       ibin_sts(i) = 0
+       call get_newbin(dtdiffi,dtmax,ibin_sts(i),allow_decrease,.false.)
+       nbinmaxstsnew = max(nbinmaxstsnew,int(ibin_sts(i)))
+    endif
 
 #else
     ! global timestep needs to be minimum over all particles

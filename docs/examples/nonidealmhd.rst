@@ -84,8 +84,10 @@ for magnetic field strength (``Bzero`` or mass-to-flux ratio), turbulence
 (``rms_mach``), Bonnor–Ebert options, and sinks.
 
 Non-ideal coefficients are set in the ``.in`` file (NICIL block) after setup.
-Self-gravity and super-timestepping for non-ideal terms are handled automatically
-in this preset.
+Self-gravity is handled automatically in this preset. By default the Ohmic and
+ambipolar timesteps limit the timestep; to super-timestep these terms instead
+(Alexiades, Amiez & Gremaud 1996; Wurster, Price & Ayliffe 2014), set
+``use_sts = T`` in the ``.in`` file.
 
 Ideal MHD benchmarks (comparison)
 ---------------------------------

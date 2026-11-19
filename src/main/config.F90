@@ -240,6 +240,7 @@ module dim
  logical, parameter :: fast_divcurlB   = .true.
  integer, parameter :: n_nden_phantom  = 0
 #endif
+ integer :: maxsts = 1  ! size of the super-timestepping bin arrays (maxp with individual timesteps)
  logical            :: calculate_density  = .true.  ! do not toggle; initialised for efficiency
  logical            :: calculate_divcurlB = .true.  ! do not toggle; initialised for efficiency
 
@@ -428,6 +429,7 @@ subroutine update_max_sizes(n,ntot)
     maxmhd = maxp
     if (mhd_nonideal) maxmhdni = maxp
  endif
+ if (mhd_nonideal .and. ind_timesteps) maxsts = maxp
 
  if (gravity) maxgrav = maxp
  if (gr) maxgr = maxp

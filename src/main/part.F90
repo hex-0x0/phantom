@@ -34,7 +34,7 @@ module part
                maxTdust,store_dust_temperature,use_krome,maxp_krome, &
                do_radiation,gr,maxgr,maxgran,n_nden_phantom,do_nucleation,&
                inucleation,itau_alloc,itauL_alloc,inject_parts,use_apr,apr_maxlevel,&
-               maxp_apr,maxptmassgr,use_sinktree,nvel_ptmass
+               maxp_apr,maxptmassgr,use_sinktree,nvel_ptmass,maxsts
  use dtypekdtree, only:kdnode
 #ifdef KROME
  use krome_user, only:krome_nmols
@@ -394,6 +394,13 @@ module part
  integer(kind=1), allocatable :: ibin_wake(:)
  real(kind=4),    allocatable :: dt_in(:)
  real,            allocatable :: twas(:)
+!
+!--super-timestepping (with individual timesteps): the bin set by the
+!  diffusive timestep alone, and whether the particle is active, normally
+!  or as part of the supersteps (isactive_* in timestep_sts)
+!
+ integer(kind=1), allocatable :: ibin_sts(:)
+ integer(kind=1), allocatable :: istsactive(:)
 
  integer(kind=1), allocatable    :: iphase(:)
  logical, public    :: all_active = .true.
@@ -415,10 +422,10 @@ module part
 !
 !--size of the buffer required for transferring particle
 !  information between MPI threads: an upper bound on the values packed by
-!  fill_sendbuf, i.e. 142 for all optional fields that do not depend on the
+!  fill_sendbuf, i.e. 144 for all optional fields that do not depend on the
 !  number of dust species, plus the dust arrays and the chemical abundances
 !
- integer, parameter :: ipartbufsize = 142 + 6*maxdustsmall + 2*maxdusttypes &
+ integer, parameter :: ipartbufsize = 144 + 6*maxdustsmall + 2*maxdusttypes &
                                     + max(nabundances,krome_nmols) &
                                     + 3 + n_nden_phantom & ! Bxyz, nden_nimhd
                                     + 6  ! Stamatellos cooling stores
@@ -554,6 +561,8 @@ subroutine allocate_part
  call allocate_array('ibin_wake', ibin_wake, maxindan)
  call allocate_array('dt_in', dt_in, maxindan)
  call allocate_array('twas', twas, maxindan)
+ call allocate_array('ibin_sts', ibin_sts, maxsts)
+ call allocate_array('istsactive', istsactive, maxsts)
  call allocate_array('iphase', iphase, maxphase)
  call allocate_array('gradh', gradh, ngradh, maxgradh)
  call allocate_array('rho', rho, maxp)
@@ -650,6 +659,8 @@ subroutine deallocate_part
  if (allocated(ibin_wake))    deallocate(ibin_wake)
  if (allocated(dt_in))        deallocate(dt_in)
  if (allocated(twas))         deallocate(twas)
+ if (allocated(ibin_sts))     deallocate(ibin_sts)
+ if (allocated(istsactive))   deallocate(istsactive)
  if (allocated(nucleation))   deallocate(nucleation)
  if (allocated(tau))          deallocate(tau)
  if (allocated(tau_lucy))     deallocate(tau_lucy)
@@ -754,6 +765,10 @@ subroutine init_part
     ibin_wake(:)  = 0
     dt_in(:)      = 0.
     twas(:)       = 0.
+ endif
+ if (maxsts==maxp) then
+    ibin_sts(:)   = 0
+    istsactive(:) = 0
  endif
  if (use_sinktree) iphase(maxpsph+1:maxp) = isink
 
@@ -1422,6 +1437,10 @@ subroutine copy_particle(src,dst,new_part)
     dt_in(dst)      = dt_in(src)
     twas(dst)       = twas(src)
  endif
+ if (maxsts==maxp) then
+    ibin_sts(dst)   = ibin_sts(src)
+    istsactive(dst) = istsactive(src)
+ endif
  if (use_dust) then
     dustfrac(:,dst) = dustfrac(:,src)
     dustevol(:,dst) = dustevol(:,src)
@@ -1510,6 +1529,10 @@ subroutine copy_particle_all(src,dst,new_part)
     ibin_wake(dst)  = ibin_wake(src)
     dt_in(dst)      = dt_in(src)
     twas(dst)       = twas(src)
+ endif
+ if (maxsts==maxp) then
+    ibin_sts(dst)   = ibin_sts(src)
+    istsactive(dst) = istsactive(src)
  endif
  if (use_dust) then
     if (maxp_dustfrac==maxp) dustfrac(:,dst)  = dustfrac(:,src)
@@ -1625,6 +1648,10 @@ subroutine combine_two_particles(keep,discard)
     ibin_wake(keep)  = min(ibin_wake(keep), ibin_wake(discard))
     dt_in(keep)      = min(dt_in(keep), dt_in(discard))
     twas(keep)       = min(twas(keep), twas(discard))
+ endif
+ if (maxsts==maxp) then
+    if (istsactive(keep) /= istsactive(discard)) make_warning = .true.
+    ibin_sts(keep) = min(ibin_sts(keep),ibin_sts(discard))
  endif
  if (use_dust) then
     if (maxp_dustfrac==maxp) dustfrac(:,keep)  = 0.5*(dustfrac(:,keep) + dustfrac(:,discard))
@@ -1921,6 +1948,10 @@ subroutine fill_sendbuf(i,xtemp,nbuf)
        call fill_buffer(xtemp,ibin_wake(i),nbuf)
        call fill_buffer(xtemp,dt_in(i),nbuf)
        call fill_buffer(xtemp,twas(i),nbuf)
+       if (maxsts==maxp) then
+          call fill_buffer(xtemp,ibin_sts(i),nbuf)
+          call fill_buffer(xtemp,istsactive(i),nbuf)
+       endif
     endif
     call fill_buffer(xtemp,iorig(i),nbuf)
     if (size(iseed_sink) > 0) call fill_buffer(xtemp,iseed_sink(i),nbuf)
@@ -2034,6 +2065,10 @@ subroutine unfill_buffer(ipart,xbuf)
     ibin_wake(ipart)    = nint(unfill_buf(xbuf,j),kind=1)
     dt_in(ipart)        = real(unfill_buf(xbuf,j),kind=kind(dt_in))
     twas(ipart)         = unfill_buf(xbuf,j)
+    if (maxsts==maxp) then
+       ibin_sts(ipart)   = nint(unfill_buf(xbuf,j),kind=1)
+       istsactive(ipart) = nint(unfill_buf(xbuf,j),kind=1)
+    endif
  endif
  iorig(ipart)           = nint(unfill_buf(xbuf,j),kind=8)
  if (size(iseed_sink) > 0) iseed_sink(ipart) = nint(unfill_buf(xbuf,j),kind=8)
