@@ -44,7 +44,7 @@ contains
 !  (this is everything needed to restart a run)
 !+
 !-------------------------------------------------------------------
-recursive subroutine write_fulldump(t,dumpfile,ntotal,iorder,sphNG)
+recursive subroutine write_fulldump(t,dumpfile,ntotal,iorder,sphNG,ierrwrite)
  use dim,   only:maxp,maxvxyzu,maxalpha,ndivcurlv,ndivcurlB,maxgrav,gravity,use_dust,&
                    track_lum,use_dustgrowth,store_dust_temperature,gr,do_nucleation,&
                    ind_timesteps,mhd_nonideal,use_krome,h2chemistry,update_muGamma,mpi,use_apr
@@ -80,6 +80,7 @@ recursive subroutine write_fulldump(t,dumpfile,ntotal,iorder,sphNG)
  integer,          intent(in), optional :: iorder(:)
  logical,          intent(in), optional :: sphNG
  integer(kind=8),  intent(in), optional :: ntotal
+ integer,          intent(out), optional :: ierrwrite   ! 1 if the dump file could not be opened
 
  integer, parameter :: isteps_sphNG = 0, iphase0 = 0
  integer(kind=8)    :: ilen(4)
@@ -94,6 +95,8 @@ recursive subroutine write_fulldump(t,dumpfile,ntotal,iorder,sphNG)
  character(len=120)    :: blankarray
  type(dump_h)          :: hdr
  real, allocatable :: temparr(:),temparrdg(:)
+
+ if (present(ierrwrite)) ierrwrite = 0
  !
  !--collect global information from MPI threads
  !
@@ -184,7 +187,10 @@ recursive subroutine write_fulldump(t,dumpfile,ntotal,iorder,sphNG)
  !--all tasks give up together if the master could not open the file: the others would
  !  otherwise wait in the collective calls below for a master that has already left
  !
- if (reduceall_mpi('max',ierropen) /= 0) return
+ if (reduceall_mpi('max',ierropen) /= 0) then
+    if (present(ierrwrite)) ierrwrite = 1
+    return
+ endif
 
  !
  !--columns computed from other arrays: once here, not in every pass of the
@@ -387,7 +393,7 @@ recursive subroutine write_fulldump(t,dumpfile,ntotal,iorder,sphNG)
        if (id==master) call warning('write_fulldump','parallel write of '//trim(dumpfile)// &
           ' failed: writing it again, and from now on, one task after another')
        dump_parallel_failed = .true.
-       call write_fulldump(t,dumpfile,ntotal,iorder,sphNG)
+       call write_fulldump(t,dumpfile,ntotal,iorder,sphNG,ierrwrite)
        return
     endif
     call barrier_mpi()   ! the dump is complete on return
@@ -408,9 +414,9 @@ end subroutine write_fulldump
 !  they are), and if MPI-IO does direct I/O on the file (mpiio_open): ordinary
 !  writes from several tasks into one file are no faster than the tasks
 !  taking turns.  PHANTOM_DUMP_PARALLEL=always skips the direct I/O test.
-!  The master task closes the header to check it and to get
-!  its size (hdrbytes); the file is then open through MPI-IO, or, if the
-!  tasks are to take turns, open again on the master to append.
+!  The master task closes the header to check it and to get its size
+!  (hdrbytes); the file is then open through MPI-IO, or, if the tasks are
+!  to take turns, open again on the master to append.
 !+
 !--------------------------------------------------------------------
 logical function dump_parallel_ok(dumpfile,hdrbytes) result(ok)
